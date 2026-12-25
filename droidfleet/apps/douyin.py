@@ -24,7 +24,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple, TypeVar
 
-from droidfleet import earnings, ocr, progress, tasklist
+from droidfleet import earnings, ocr, progress, screen_power, tasklist
 from droidfleet.device import Adb, AdbError, focused_component, is_adb_transport_failure
 from droidfleet.human import HumanProfile, Observation, confirm_stable, observe_tap, read_after_interruption
 from droidfleet.ollama import (
@@ -34,7 +34,7 @@ from droidfleet.ollama import (
 
 APP_PACKAGE = "com.ss.android.ugc.aweme.lite"
 DISMISS_LABELS = ["关闭", "取消", "稍后再说", "以后再说", "暂不", "暂不开启", "我知道了"]
-AD_COUNTDOWN_RE = re.compile(r"([0-9]+)秒后可领奖励")
+AD_COUNTDOWN_RE = re.compile(r"([0-9]+)秒后可领(?:取)?奖励")
 
 USAGE = """用法
   python3 scripts/douyin_rewards.py --help          显示帮助
@@ -46,7 +46,7 @@ USAGE = """用法
   python3 scripts/douyin_rewards.py --run           依次运行看广告赚金币、连续看视频（限时）
   python3 scripts/douyin_rewards.py --run ad        看广告赚金币
   python3 scripts/douyin_rewards.py --run shop      逛街赚钱，来回滚动并核对一次任务进度
-  python3 scripts/douyin_rewards.py --task full     只循环执行看广告赚金币、逛街赚钱
+  python3 scripts/douyin_rewards.py --task full     循环执行开宝箱得金币、看广告赚金币、逛街赚钱
   python3 scripts/douyin_rewards.py --task chest    开宝箱，金币数字稳定后看广告并处理续看奖励
   python3 scripts/douyin_rewards.py --run video     连续看视频赚金币，完成当前档位后停止
   python3 scripts/douyin_rewards.py --run target-video  连续刷指定视频赚金币，每批 3 条，按页面提示结算
@@ -560,14 +560,52 @@ class Screen:
         for line in self.lines:
             if not (0.88 <= line.y <= 0.95 and 0.02 <= line.x <= 0.98):
                 continue
+            if line.min_x < .15 and line.x < .30 and re.fullmatch(r"首页\s*朋友", line.text.strip()):
+                return True
             label = line.text[:2] if line.text.startswith("消息") else line.text
             if label in tab_labels:
                 return True
-        return False
+        # 背景变化时两侧标签都可能漏读，独立核验底部红色图标内的「赚钱」。
+        return _earning_tab_icon(self) is not None
+
+    def _packet_progress(self) -> int | None:
+        """新版右侧圆框内，金色计数紧贴红色红包上缘。"""
+        if not self.png or self.width >= self.height:
+            return None
+        from io import BytesIO
+
+        try:
+            from PIL import Image, ImageOps
+
+            left, right = round(.85 * self.width), round(.94 * self.width)
+            with Image.open(BytesIO(self.png)) as image:
+                packet = image.crop((left, round(.267 * self.height), right, round(.305 * self.height))).convert("RGB")
+                red = sum(r >= 200 and g < 100 and b < 125 for r, g, b in packet.get_flattened_data())
+                if red < .30 * packet.width * packet.height:
+                    return None
+                band = image.crop((left, round(.251 * self.height), right, round(.271 * self.height))).convert("RGB")
+            mask = Image.new("L", band.size)
+            mask.putdata([0 if r > 205 and g > 185 and 10 < r - g < 45 and r - b > 45 else 255
+                          for r, g, b in band.get_flattened_data()])
+            if not mask.histogram()[0]:
+                return None
+            scale = 64 / mask.height
+            large = mask.resize((round(mask.width * scale), 64), Image.Resampling.LANCZOS)
+            with tempfile.TemporaryDirectory(prefix="droidfleet-ocr-") as folder:
+                path = Path(folder) / "counter.png"
+                ImageOps.expand(large, border=22, fill=255).save(path)
+                lines = _payload_lines(_ocr_helper(["ocr", str(path)]))
+            if len(lines) == 1 and re.fullmatch(r"[0-9]{1,4}", lines[0].text):
+                return int(lines[0].text)
+        except (ImportError, RunError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            pass
+        return None
 
     def feed_progress(self) -> Optional[int]:
         if self.task_page() or not (self.earning_tab() is not None or self.on_video_feed()):
             return None
+        if (count := self._packet_progress()) is not None:
+            return count
         line = next(
             (item for item in self.lines
              if matches(item.text, "^[0-9]{1,4}$")
@@ -703,8 +741,29 @@ class Screen:
         return (any("任务面板" in line.text for line in self.lines)
                 and any("逛街得奖励" in line.text for line in self.lines))
 
+    def _shopping_panel_row(self) -> Optional[ScreenText]:
+        # OCR 可能把标题两侧的装饰点合并为「嘰任务面板」。
+        title = _confirmed_button(self, r".{0,3}任务面板.{0,3}", x=(.32, .68), y=(.25, .76))
+        if title is None:
+            return None
+        return _confirmed_button(self, "逛街得奖励", x=(.07, .48), y=(title.y + .035, title.y + .16))
+
     def shopping_done_panel(self) -> bool:
-        return self.shopping_task_panel() and any(line.text == "已完成" for line in self.lines)
+        row = self._shopping_panel_row()
+        return row is not None and _confirmed_button(
+            self, "已完成", x=(.67, .96), y=(row.y - .02, row.y + .042)) is not None
+
+    def shopping_zero_button(self) -> Optional[ScreenText]:
+        row = self._shopping_panel_row()
+        if (row is None or self.task_page() or self.shopping_done_panel() or _accumulated_reward(self)
+                or self.ad_badge() or _ad_offer_present(self) or self.rest_reminder()
+                or self.network_error() or self.reward_rejected()):
+            return None
+        detail = _confirmed_button(self, r"再看\s*\d{1,3}\s*秒可领取?\s*[\d,，]+\s*金[币市]",
+                                   x=(.08, .58), y=(row.y + .008, row.y + .055))
+        if detail is None or not re.match(r"再看\s*0{1,3}\s*秒", detail.text.strip()):
+            return None
+        return _confirmed_button(self, "去浏览", x=(.67, .96), y=(row.y - .02, row.y + .042))
 
     def shopping_popup_suspected(self) -> bool:
         # 逛街卡片的广告正文也会写「每日签到领…」，只识别弹窗区域里的完整文案。
@@ -861,7 +920,7 @@ class Screen:
             if len(claims) == 1:
                 return claims[0]
         y_before, y_after = (-.027, .062) if task in (TaskKind.shop, TaskKind.ad) else (-.05, .05)
-        chest = self.daily_text(r"^开(?:宝)?箱得金币$", x=(.72, .97), y=(.79, .92))
+        chest = _chest_label(self.lines)
         found = [
             line for line in self.lines
             if line.x > 0.74 and y_before < line.y - row.y < y_after and line.text.strip() in task.buttons
@@ -1099,7 +1158,7 @@ def device_serial() -> Optional[str]:
 
 _ADB_FOCUS = ("shell", "dumpsys", "window", "displays")
 _ADB_SCREENSHOT = ("exec-out", "screencap", "-p")
-_ADB_READS = {_ADB_FOCUS, _ADB_SCREENSHOT}
+_ADB_READS = {_ADB_FOCUS, _ADB_SCREENSHOT, *screen_power.READS}
 
 
 def _adb_command(serial: str | None, arguments: Sequence[str], timeout: float) -> bytes:
@@ -1176,6 +1235,10 @@ def adb(*arguments: str) -> bytes:
     run_log.adb_result(args=list(arguments), ms=int((time.monotonic() - started) * 1000),
                        bytes=len(output))
     return output
+
+
+def _prepare_screen() -> None:
+    screen_power.prepare_task(lambda cmd: adb("shell", cmd), task_log.write)
 
 
 def phone_focus() -> Optional[str]:
@@ -1766,6 +1829,9 @@ def finish_ad() -> Screen:
 
 
 def finish_shopping(initial: Screen, *, entry_page: tuple[Screen, ScreenText] | None = None) -> Screen:
+    if entry_page is None and initial.shopping_zero_button() is not None:
+        task_log.write("接续上次归零后停留的逛街任务面板")
+        return _settle_shopping_visit(initial, before=None, balance=None)
     kind = TaskKind.shop
     page, entry = entry_page or _search_reward_entry(initial, kind)
     if entry is None:
@@ -1779,7 +1845,8 @@ def finish_shopping(initial: Screen, *, entry_page: tuple[Screen, ScreenText] | 
     balance = page.balance()
 
     def opened(item: Screen) -> bool:
-        return item.shopping_header() or item.read_shopping_badge() is not None or item.shopping_done_panel()
+        return (item.shopping_header() or item.read_shopping_badge() is not None
+                or item.shopping_done_panel() or item.shopping_zero_button() is not None)
 
     def reenter() -> tuple[Screen, bool]:
         task_log.write("按页面提示重新进入逛街", warning=True)
@@ -1807,6 +1874,7 @@ def _settle_shopping_visit(
     down = True
     group = human_profile().rng.randint(2, 4)
     badge_opened = False
+    panel_browsed = False
     panel_done = receipt_claimed = False
     interruption_seen = False
     settlement_network_error = False
@@ -1823,6 +1891,28 @@ def _settle_shopping_visit(
                 task_log.write("逛街任务面板显示「已完成」")
                 panel_done = True
                 break
+            if (browse := screen.shopping_zero_button()) is not None:
+                if not panel_browsed:
+                    task_log.write("逛街任务面板显示「再看0秒」，核对同一行的「去浏览」")
+                    try:
+                        tap(browse, screen, quick=True, locate=Screen.shopping_zero_button)
+                    except ScreenRecognitionError:
+                        # 二次定位时可能已自动弹出奖励。不能继续点击旧坐标。
+                        fresh = capture()
+                        if not (_accumulated_reward(fresh) or fresh.shopping_done_panel() or fresh.task_page()):
+                            raise
+                        screen = fresh
+                        last_timer = 0
+                        continue
+                    panel_browsed = badge_opened = True
+                    last_timer = 0
+                    zero_since = time.monotonic()
+                elif zero_since is not None and now - zero_since >= 10:
+                    task_log.write("逛街面板仍未刷新，不重复点击，返回赚钱页核对进度", warning=True)
+                    break
+                time.sleep(.5)
+                screen = capture()
+                continue
             if screen.task_page():
                 if last_timer is not None:
                     break
@@ -1846,6 +1936,7 @@ def _settle_shopping_visit(
                         last_timer = None
                         zero_since = None
                         badge_opened = False
+                        panel_browsed = False
                         settlement_network_error = False
                         interruption_seen = False
                         last_valid = last_change = last_swipe = time.monotonic()
@@ -1905,7 +1996,8 @@ def _settle_shopping_visit(
             raise unknown(screen, "逛街倒计时或奖励结算超时")
 
     if not screen.task_page():
-        if not (panel_done or receipt_claimed) or _accumulated_reward(screen):
+        stalled_panel = panel_browsed and screen.shopping_zero_button() is not None
+        if not (panel_done or receipt_claimed or stalled_panel) or _accumulated_reward(screen):
             raise UnresolvedScreen("逛街奖励仍未确认收下")
         input_cmd("keyevent", "KEYCODE_BACK")
         screen = reach_task_page(prepare_task=True)
@@ -1915,18 +2007,20 @@ def _settle_shopping_visit(
         return item.task_page() and ((before is not None and completed is not None and completed > before)
                                      or (balance is not None and (item.balance() or 0) > balance))
 
-    if settlement_network_error and not receipt_claimed:
+    if (settlement_network_error or panel_browsed) and not receipt_claimed:
         for _ in range(3):
             if settled(screen):
                 return screen
             time.sleep(0.8)
             screen = capture()
         if not settled(screen):
-            if panel_done or reenter_attempted:
-                task_log.write("逛街页面曾提示网络错误，余额未增加，未确认到账", warning=True)
+            if panel_done or reenter_attempted or panel_browsed:
+                task_log.write("逛街返回后未确认余额或任务进度增加，未确认到账", warning=True)
                 screen._reward_unconfirmed = True
                 return screen
             raise RunError(network_error_message)
+    elif panel_done and not settled(screen):
+        screen._reward_unconfirmed = True
     elif not (panel_done or receipt_claimed):
         screen = wait_for("核对逛街任务到账", 10, until=settled)
     return screen
@@ -1937,8 +2031,15 @@ def _settle_shopping_visit(
 
 def _earning_tab_icon(screen: Screen) -> ScreenText | None:
     """Read the white label inside the red navigation icon when regular OCR misses it."""
-    if not screen.on_video_feed() or screen.popup_suspected() or screen.width >= screen.height:
+    if (not screen.png or screen.width >= screen.height or screen.task_page()
+            or screen.ad_badge() is not None or screen.popup_suspected()):
         return None
+    if not hasattr(screen, "_earning_icon"):
+        screen._earning_icon = _read_earning_icon(screen)
+    return screen._earning_icon
+
+
+def _read_earning_icon(screen: Screen) -> ScreenText | None:
     from io import BytesIO
 
     try:
@@ -1947,7 +2048,7 @@ def _earning_tab_icon(screen: Screen) -> ScreenText | None:
         left, top = round(.43 * screen.width), round(.86 * screen.height)
         with Image.open(BytesIO(screen.png)) as image:
             region = image.crop((left, top, round(.57 * screen.width), round(.948 * screen.height))).convert("RGB")
-        reds = [(i % region.width, i // region.width) for i, (r, g, b) in enumerate(region.getdata())
+        reds = [(i % region.width, i // region.width) for i, (r, g, b) in enumerate(region.get_flattened_data())
                 if r >= 175 and r - g >= 90 and r - b >= 65]
         if not reds:
             return None
@@ -1979,8 +2080,10 @@ def tap_earning_tab(screen: Screen) -> bool:
     x, y = (0.38, 0.62), (0.86, 0.95)
 
     def locate(page: Screen) -> Optional[ScreenText]:
+        if page.task_page() or page.popup_suspected() or not page.on_video_feed():
+            return None
         label = page.daily_text(r"^赚钱$", x=x, y=y)
-        if label is not None or not page.on_video_feed() or page.popup_suspected():
+        if label is not None:
             return label
         frame = ocr.Screen(page.png, page.width, page.height, [])
         bounds = (round(x[0] * page.width), round(y[0] * page.height),
@@ -2011,11 +2114,15 @@ def reach_task_page(
     daily_mode: bool = False,
     prepare_task: bool = False,
     settle_video_receipt: bool = False,
+    resume_ad_offer: bool = False,
+    returning_from_feed: bool = False,
+    resume_shop: bool = False,
 ) -> Screen:
     relaunched = False
     latest: Optional[Screen] = None
     attempted_recovery = False
     backs = 0
+    feed_rechecks = 0
     for _ in range(8):
         try:
             screen = capture()
@@ -2030,6 +2137,8 @@ def reach_task_page(
         if ignore_rest_reminder and screen.rest_reminder():
             screen = resume_video_after_reminder(screen)
         latest = screen
+        if resume_shop and screen.shopping_zero_button() is not None:
+            return screen
         if settle_video_receipt and (screen.video_reward() or _accumulated_reward(screen)):
             task_log.write("收下上次连续看视频留下的奖励")
             after = _claim_video_tier(screen)
@@ -2037,6 +2146,8 @@ def reach_task_page(
                 return after
             continue
         if screen.ad_finished():
+            if resume_ad_offer and _ad_offer_present(screen):
+                return screen
             return return_from_finished_ad(screen)
         if screen.target_video_offer() is not None:
             raise RunError("指定视频页有「继续领金币」提示，请先处理该提示")
@@ -2179,17 +2290,29 @@ def reach_task_page(
                     6,
                     until=lambda item: item.task_page() and item.balance() is not None,
                 )
+        if screen.daily_text(r"再按(?:一次|1次).*退出"):
+            returning_from_feed = True
+            pause(1)
+            continue
         if (not screen.popup_suspected() and screen.target_video_badge() is not None
                 and screen.target_video_back() is not None):
             tap(screen.target_video_back(), screen)  # type: ignore[arg-type]
-        elif not screen.popup_suspected() and screen.on_video_feed() and tap_earning_tab(screen):
+        elif not screen.popup_suspected() and screen.on_video_feed():
+            # 首页按返回可能触发退出。入口暂时漏读时留在视频页重读。
+            returning_from_feed = True
+            if not tap_earning_tab(screen):
+                task_log.write("暂未确认底部「赚钱」，留在视频页重新识别")
             pause(1)
             continue
         elif (screen.ad_badge() is not None or screen.shopping_page() or screen.shopping_ended()
               or screen.target_video_badge() is not None):
             input_cmd("keyevent", "KEYCODE_BACK")
         else:
-            if backs < 2:
+            if returning_from_feed and feed_rechecks < 3:
+                feed_rechecks += 1
+                pause(1)
+                continue
+            if not returning_from_feed and backs < 2:
                 backs += 1
                 input_cmd("keyevent", "KEYCODE_BACK")
                 pause(1.0)
@@ -2549,7 +2672,7 @@ def finish_video(initial: Screen, until_complete: bool) -> Tuple[Screen, bool]:
 
         if feed.video_reward() or _accumulated_reward(feed):
             return _claim_video_tier(feed), True
-        page = feed if _task_list_open(feed) else reach_task_page(prepare_task=True)
+        page = feed if _task_list_open(feed) else reach_task_page(prepare_task=True, returning_from_feed=True)
         page, button = find(page)
         updated = page.video_progress()
         if updated is not None and updated[1] >= goal:
@@ -3212,6 +3335,8 @@ def run_daily(tasks: Optional[Sequence["DailyTask"]] = None, *, record_earnings:
 
     for task in (tasks if tasks else DailyTask):
         task_log.begin(None, label=task.value)
+        if initial is None:
+            _prepare_screen()
         key = next(key for key, daily in DAILY_MAP.items() if daily == task)
         attempt = None
         coins_before = None
@@ -3331,6 +3456,7 @@ def run(tasks: Sequence[TaskKind], *, record_earnings: bool = True, initial: Scr
     task_log.begin(tasks[0] if len(tasks) == 1 else None)
     page = initial
     if page is None:
+        _prepare_screen()
         try:
             page = _top_task_list(reach_task_page(ignore_rest_reminder=dedicated_video, prepare_task=True))
         except BaseException:
@@ -3341,6 +3467,8 @@ def run(tasks: Sequence[TaskKind], *, record_earnings: bool = True, initial: Scr
 
     for index, task in enumerate(tasks):
         task_log.begin(task)
+        if index:
+            _prepare_screen()
         before = None
         coins = None
         try:
@@ -3455,6 +3583,7 @@ DOUYIN_TASKS: dict[str, tuple[str, str]] = {
 
 TASK_ORDER = ("chest", "video", "reserve", "ad", "wallet", "target-video",
               "week", "hammer", "shortcut", "sign-in")
+FULL_AUTO_ORDER = ("chest", "ad", "shop")
 
 DAILY_MAP = {
     "sign-in": DailyTask.sign_in,
@@ -3604,9 +3733,12 @@ def _settle_chest(screen: Screen) -> Screen:
                         dismissed = True
         else:
             previous_amount, stable_frames = None, 0
-            if boost_clicked and (_ad_offer_present(screen) or _accumulated_reward(screen)):
+            if boost_clicked and (_ad_offer_present(screen) or _accumulated_reward(screen)
+                                  or (not screen.task_page() and screen.ad_badge() is not None)
+                                  or _ad_live_room(screen)):
                 screen = _watch_ad_rewards(screen, return_to_chest=True)
                 deadline = time.monotonic() + 18
+                list_frames = 0
                 continue
             settled = seen_reward and (boost_clicked or not boost_offered or dismissed)
             list_frames = list_frames + 1 if settled and _task_list_open(screen) else 0
@@ -3618,18 +3750,54 @@ def _settle_chest(screen: Screen) -> Screen:
     raise unknown(screen, "确认宝箱奖励、滚动金币或后续广告结算")
 
 
+CHEST_X, CHEST_Y = (.67, .98), (.68, .95)
+CHEST_LABEL = r"开(?:宝)?箱(?:得金币)?"
+CHEST_READY = "开宝箱得金币"
+
+
+def _chest_label(lines: Sequence[ScreenText]) -> ScreenText | None:
+    hits = []
+    for line in lines:
+        if not (CHEST_X[0] <= line.x <= CHEST_X[1] and CHEST_Y[0] <= line.y <= CHEST_Y[1]):
+            continue
+        text = re.sub(r"\s+", "", line.text)
+        # 720p 斜体标签会读成「开至葙得金币」，局部 OCR 还可能带上右侧圆角。
+        if re.fullmatch(CHEST_LABEL, text) or (
+            .72 <= line.x <= .95 and .78 <= line.y <= .92
+            and re.fullmatch(r"开[宝至][箱葙]得金[币市][）)]?", text)
+        ):
+            hits.append(ScreenText(CHEST_READY, line.bounds))
+        elif (.78 <= line.x <= .91 and .80 <= line.y <= .92
+              and re.fullmatch(r"(?:\d{1,2}分)?[0-5]?\d[秒耖]后领(?:取)?", text)):
+            hits.append(ScreenText(text.replace("耖", "秒"), line.bounds))
+    return hits[0] if len(hits) == 1 else None
+
+
+def _chest_badge(screen: Screen) -> ScreenText | None:
+    if not _task_list_open(screen):
+        return None
+    if not hasattr(screen, "_chest_entry"):
+        _, chest = _read_task_entry(screen, lambda page: _chest_label(page.lines))
+        if chest is None and screen.png and screen.height > screen.width:
+            frame = ocr.Screen(screen.png, screen.width, screen.height, [])
+            bounds = (round(.69 * screen.width), round(.84 * screen.height),
+                      round(.99 * screen.width), round(.895 * screen.height))
+            cropped = ocr.read_crop(frame, bounds)
+            chest = _chest_label([ScreenText(line.text, (line.min_x, line.min_y, line.w, line.h))
+                                  for line in cropped])
+        screen._chest_entry = chest
+    return screen._chest_entry
+
+
 def run_chest(initial: Screen | None = None) -> Screen:
     screen = initial if initial is not None else _top_task_list(reach_task_page(prepare_task=True))
-    x, y = (0.67, 0.98), (0.68, 0.95)
-    label = r"开(?:宝)?箱(?:得金币)?"
-
-    def locate(page: Screen) -> Optional[ScreenText]:
-        return page.daily_text(f"^{label}$", x=x, y=y) if page.task_page() else None
-
-    screen, chest = _read_task_entry(screen, locate)
+    chest = _chest_badge(screen)
     if chest is not None:
-        tap(chest, screen, locate=lambda page: _read_task_entry(page, locate)[1])
-    elif not _task_list_open(screen) or not tap_named_control(screen, label, x=x, y=y, label="开宝箱"):
+        if chest.text != CHEST_READY:
+            raise DailyTaskSkipped(f"宝箱冷却中，{chest.text}，本次跳过")
+        tap(chest, screen, locate=_chest_badge)
+    elif not _task_list_open(screen) or not tap_named_control(
+            screen, CHEST_LABEL, x=CHEST_X, y=CHEST_Y, label="开宝箱"):
         raise RunError("没有找到可点击的宝箱按钮")
     return _settle_chest(capture())
 
@@ -3721,9 +3889,68 @@ def _receive_accumulated_reward(screen: Screen) -> Screen:
     raise UnresolvedScreen("累计奖励按钮已点击，弹窗尚未关闭")
 
 
+def _ad_offer_titles(screen: Screen) -> list[ScreenText]:
+    return [line for line in screen.lines if .25 <= line.x <= .75 and .28 <= line.y <= .53
+            and re.search(r"再看(?:一|1)个视频.*(?:额外|获得|领取)", line.text)]
+
+
 def _ad_offer_present(screen: Screen) -> bool:
-    return any(0.25 <= line.x <= 0.75 and 0.28 <= line.y <= 0.53
-               and re.search(r"再看(?:一|1)个视频.*(?:额外|获得|领取)", line.text) for line in screen.lines)
+    return bool(_ad_offer_titles(screen))
+
+
+def _ad_red_digits(screen: Screen) -> int | None:
+    """从续看标题和领取按钮之间提取大号红字，排除小号加号和金币单位。"""
+    if not screen.png or screen.width >= screen.height:
+        return None
+    titles = _ad_offer_titles(screen)
+    button = _confirmed_button(screen, r"领取奖励", y=(.46, .74))
+    if len(titles) != 1 or button is None or not .04 <= button.min_y - titles[0].max_y <= .19:
+        return None
+    from io import BytesIO
+
+    try:
+        from PIL import Image, ImageChops, ImageOps
+
+        box = (round(.23 * screen.width), round((titles[0].max_y + .006) * screen.height),
+               round(.77 * screen.width), round((button.min_y - .028) * screen.height))
+        with Image.open(BytesIO(screen.png)) as source:
+            red, green, _ = source.crop(box).convert("RGB").split()
+        mask = ImageChops.subtract(red, green).point(lambda value: 255 if value >= 100 else 0)
+        digits = []
+        for span in re.finditer(rb"\x01+", bytes(mask.getprojection()[0])):
+            left, right = span.span()
+            bounds = mask.crop((left, 0, right, mask.height)).getbbox()
+            if bounds is None:
+                return None
+            _, top, _, bottom = bounds
+            if .023 <= (bottom - top) / screen.height <= .065:
+                digits.append((left, top, right, bottom))
+        if not 1 <= len(digits) <= 7:
+            return None
+        top, bottom = min(d[1] for d in digits), max(d[3] for d in digits)
+        if any(d[3] - d[1] < .8 * (bottom - top) for d in digits):
+            return None
+        strip = ImageOps.invert(mask.crop((digits[0][0], top, digits[-1][2], bottom)))
+        readings = []
+        with tempfile.TemporaryDirectory(prefix="droidfleet-ocr-") as folder:
+            path = Path(folder) / "amount.png"
+            for height in (28, 40):
+                size = (round(strip.width * height / strip.height), height)
+                scaled = strip.resize(size, Image.Resampling.LANCZOS)
+                padded = ImageOps.expand(scaled, border=20, fill=255)
+                padded.save(path)
+                lines = _payload_lines(_ocr_helper(["ocr", str(path)]))
+                # 中文 OCR 有时整行漏掉较短的报价。只在空读时用数字模式复核同一块图。
+                if not lines:
+                    lines = _payload_lines(_ocr_helper(
+                        ["num", str(path), "0", "0", str(padded.width), str(padded.height)]
+                    ))
+                if len(lines) != 1 or not re.fullmatch(rf"[0-9]{{{len(digits)}}}", lines[0].text):
+                    return None
+                readings.append(int(lines[0].text))
+        return readings[0] if readings[0] == readings[1] else None
+    except (ImportError, RunError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
 
 
 def _ad_followup_coins(screen: Screen) -> int | None:
@@ -3748,37 +3975,110 @@ def _ad_followup_coins(screen: Screen) -> int | None:
                   round(.72 * screen.width), round(.52 * screen.height))
         amounts = read(ScreenText(line.text, (line.min_x, line.min_y, line.w, line.h))
                        for line in ocr.read_crop(frame, bounds))
+    if not amounts:
+        return _ad_red_digits(screen)
     return amounts.pop() if len(amounts) == 1 else None
 
 
 def _ad_live_room(screen: Screen) -> bool:
     return not screen.task_page() and (
-        any(line.y <= .15 and line.x <= .62 and "本场点赞" in line.text for line in screen.lines)
-        or any(line.y >= .87 and line.x <= .32 and "说点什么" in line.text for line in screen.lines)
+        any(.025 <= line.y <= .17 and re.search(r"本场点赞|更多直播|直播人气榜|小时榜|人气榜|直播带货", line.text)
+            for line in screen.lines)
+        or any(line.y >= .86 and line.x <= .40 and re.search(r"说点什么|说两句|发个弹幕", line.text)
+               for line in screen.lines)
     )
 
 
-def _close_ad_live_room(screen: Screen, *, check_icon: bool) -> None:
-    if not _ad_live_room(screen):
-        return
-    if check_icon:
-        position = close_icon((.944, .061), screen)
-        if position is not None:
-            x, y = position[0] * screen.width, position[1] * screen.height
-            radius = min(screen.width, screen.height) * .011
-            tap_bounds((x - radius, y - radius, x + radius, y + radius), screen, "直播间右上角×", quick=True)
-            return
-    input_cmd("keyevent", "KEYCODE_BACK")
+def _ad_header_detail(screen: Screen) -> Screen:
+    """倒计时或领取成功漏读时，先复核右上角，避免把结算控件当成外层关闭键。"""
+    if not screen.png or screen.ad_badge() is not None or screen.task_page() or screen.width >= screen.height:
+        return screen
+    frame = ocr.Screen(screen.png, screen.width, screen.height, [])
+    bounds = (round(.55 * screen.width), round(.022 * screen.height), screen.width, round(.14 * screen.height))
+    lines = ocr.read_crop(frame, bounds)
+    if not lines:
+        return screen
+    focused = copy(screen)
+    focused.lines = [ScreenText(re.sub(r"\s+", "", line.text), (line.min_x, line.min_y, line.w, line.h))
+                     for line in lines] + screen.lines
+    return focused
+
+
+def _ad_trailing_cross(screen: Screen, line: ScreenText, label: str = "×") -> ScreenText:
+    """头像、人数或领取文字可能和 × 合并，只取整行最右侧的小方块。"""
+    width = min(line.bounds[2], line.bounds[3] * screen.height / screen.width, .032)
+    height = width * screen.width / screen.height
+    return ScreenText(label, (line.max_x - width, line.y - height / 2, width, height))
+
+
+def _ad_overlay_close(screen: Screen, *, live_hint: bool = False) -> ScreenText | None:
+    """只在已辨认的广告详情页或直播间定位右上角关闭控件。"""
+    from droidfleet import safety
+
+    if (screen.width >= screen.height or screen.task_page() or screen.ad_badge() is not None
+            or _ad_offer_present(screen) or _accumulated_reward(screen) or _chest_reward_panel(screen)):
+        return None
+    header = {line.text.strip() for line in screen.lines if .02 <= line.y <= .18}
+    live = _ad_live_room(screen)
+    detail = live or live_hint or bool(header & {"广告详情", "广告页", "关闭广告", "关闭直播间"})
+    if not detail and not header & {"广告", "广告反馈"}:
+        return None
+    hits = []
+    merged = []
+    for line in screen.lines:
+        if not (.028 <= line.y <= .115 and .90 <= line.max_x <= 1):
+            continue
+        text = safety.normalize(line.text)
+        if re.fullmatch(r"关闭(?:广告|直播间)?", text) and line.min_x >= .79:
+            hits.append(line)
+        elif re.fullmatch(r"(?:更多直播|[\d.万千]+(?:人观看|观看|人在线)?)?[×✕✖xX]", text):
+            hits.append(_ad_trailing_cross(screen, line))
+        elif detail and line.bounds[2] > .12 and re.fullmatch(r"[^\u4e00-\u9fff]{1,16}[×✕✖xX]", text):
+            merged.append(line)
+        elif (live and line.bounds[2] > .15 and line.bounds[3] <= .052
+              and .035 <= line.y <= .09 and .92 <= line.max_x <= .985
+              and re.fullmatch(r".{1,18}[×✕✖xX]", text)
+              and not re.search(r"秒|领取|奖励|金币|退出|关注|购买|下单|下载|安装|打开", text)
+              and not safety.check(text[:-1])):
+            # 人数与背景叠加可能读成「资艮×」，也可能把整条直播顶栏合并为一行。
+            # 只为图标核验排除合并行，真实交叉笔画仍须落在行末，其他文字仍遮挡。
+            merged.append(line)
+    if hits:
+        # 局部和整屏 OCR 可能给出同一控件的两份结果，位置不一致时不点。
+        first = hits[0]
+        return first if all(abs(line.x - first.x) < .025 and abs(line.y - first.y) < .012
+                            for line in hits) else None
+    if screen.png and detail:
+        # 头像偶尔被读成杂符号。仅在寻找真实交叉笔画时排除该行，其他文字仍遮挡点击。
+        visual = screen
+        if merged:
+            visual = copy(screen)
+            visual.lines = [line for line in screen.lines if line not in merged]
+        for near_y in (.051, .064, .077):
+            point = close_icon((.944, near_y), visual)
+            if point is not None and (not merged or any(
+                    0 <= line.max_x - point[0] <= .032 and line.min_y <= point[1] <= line.max_y for line in merged)):
+                x, y = point
+                dy = .011 * screen.width / screen.height
+                return ScreenText("×", (x - .011, y - dy, .022, 2 * dy))
+    return None
 
 
 def _ad_success_control(screen: Screen) -> ScreenText | None:
     badge = screen.ad_badge()
-    if badge is None or not screen.ad_finished():
+    if (badge is None or not screen.ad_finished() or _ad_offer_present(screen)
+            or _accumulated_reward(screen) or _chest_reward_panel(screen)):
         return None
     text = badge.text.strip()
+    if badge.max_x >= .88 and re.search(r"领取成功\s*[×✕✖xX]$", text):
+        return _ad_trailing_cross(screen, badge, "领取成功旁的×")
+    crosses = [line for line in screen.lines if re.fullmatch(r"[×✕✖xX]", line.text.strip())
+               and line.x >= .88 and 0 <= line.min_x - badge.max_x <= .09 and abs(line.y - badge.y) <= .015]
+    if len(crosses) == 1:
+        return _ad_trailing_cross(screen, crosses[0], "领取成功旁的×")
     x, y, width, height = badge.bounds
     start = text.index("领取成功")
-    # 同行可能带「反馈」和尾部 ×，只保留成功文字范围。
+    # 旧版广告没有独立的关闭键，保留领取成功文字入口。
     unit = width / len(text)
     return ScreenText("领取成功", (x + start * unit, y, 4 * unit, height))
 
@@ -3816,6 +4116,9 @@ def _watch_ad_rewards(screen: Screen, *, return_to_video_tier: bool = False, ret
     declined = False
     seen_ad = False
     live_attempts = 0
+    live_hint = False
+    previous_close: ScreenText | None = None
+    retry_close_at = 0.0
     slip_seen = False
     with progress.ad_countdown(progress.APP_DOUYIN, task_log.label, step_timeout) as observe:
         while time.monotonic() < deadline:
@@ -3828,6 +4131,8 @@ def _watch_ad_rewards(screen: Screen, *, return_to_video_tier: bool = False, ret
                     return after
                 return reach_task_page(prepare_task=True)
             offer = _ad_offer_present(screen) or chest_followup is not None
+            if not offer and not _chest_reward_panel(screen):
+                screen = _ad_header_detail(screen)
             slip = screen.reward_rejected() and screen.ad_seconds() is None and not offer
             if slip:
                 if return_to_chest or return_to_video_tier:
@@ -3847,6 +4152,7 @@ def _watch_ad_rewards(screen: Screen, *, return_to_video_tier: bool = False, ret
                     and not (awaiting_new or offer) and _task_list_open(screen)):
                 return screen
 
+            candidate = None
             if offer:
                 if not awaiting_new and not declined:
                     if return_to_chest:
@@ -3869,32 +4175,49 @@ def _watch_ad_rewards(screen: Screen, *, return_to_video_tier: bool = False, ret
                         deadline = time.monotonic() + step_timeout
                         last_known = time.monotonic()
                         diagnosed = False
+                        live_attempts = 0
+                        live_hint = False
+                        retry_close_at = 0.0
             elif (seconds := screen.ad_seconds()) is not None:
                 observe(seconds)
                 awaiting_new = False
                 success_tapped = False
-                live_attempts = 0
+                diagnosed = live_hint = False
                 last_known = now
-            elif live:
-                if live_attempts < 2 and not declined:
-                    _close_ad_live_room(screen, check_icon=live_attempts == 0)
-                    live_attempts += 1
-                    task_log.write("已处理直播间退出，核对广告倒计时")
-                    last_known = now
             elif (not (success_tapped or declined) and (return_to_chest or not awaiting_new)
                   and (action := _ad_success_control(screen))):
                 tap_text(action, screen)
                 success_tapped = True
                 awaiting_new = False
+                diagnosed = live_hint = False
                 last_known = now
-
-            if now - last_known >= 14:
+            elif (seen_ad and not (declined or slip) and live_attempts < 2 and now >= retry_close_at):
+                candidate = _ad_overlay_close(screen, live_hint=live_hint)
+                if (candidate is not None and previous_close is not None
+                        and abs(previous_close.x - candidate.x) < .02
+                        and abs(previous_close.y - candidate.y) < .01):
+                    tap_bounds(candidate.pixel_bounds(screen.width, screen.height), screen,
+                               "广告或直播页右上角关闭", quick=True)
+                    task_log.write("已点击关闭，重新核对广告倒计时或「领取成功」")
+                    live_attempts += 1
+                    candidate = None
+                    success_tapped = diagnosed = live_hint = False
+                    last_known = time.monotonic()
+                    retry_close_at = last_known + 5
+            # 首次定位可能恰好落在异常退出的边界，给关闭键一次复核机会。
+            confirming_close = candidate is not None and previous_close is None
+            previous_close = candidate
+            if now - last_known >= 14 and not confirming_close:
                 if diagnosed:
+                    if offer and not (awaiting_new or declined or return_to_chest):
+                        raise unknown(screen, "已识别续看弹窗，未能核实金币金额或对应按钮", diagnosed=True)
                     raise unknown(screen, "未确认广告倒计时、续看金额或累计结算", diagnosed=True)
                 diagnosed = True
                 decision = diagnose_screen(progress.APP_DOUYIN, "识别广告当前阶段，仅供重新核对", screen.png, timeout=20)
                 if decision is not None:
                     task_log.write(f"本地 AI 判断：{decision.reason}")
+                    # 只作场景提示。关闭键仍须在后续两帧独立定位，不采信模型给出的点击坐标。
+                    live_hint = seen_ad and bool(re.search(r"直播带货|直播间|直播购物|广告详情页", decision.reason))
                 last_known = time.monotonic()
             time.sleep(.55)
             screen = capture()
@@ -3904,6 +4227,9 @@ def _watch_ad_rewards(screen: Screen, *, return_to_video_tier: bool = False, ret
 def _run_ad(initial: Screen | None = None, *, entry_page: tuple[Screen, ScreenText] | None = None) -> Screen:
     kind = TaskKind.ad
     page = initial if initial is not None else reach_task_page(prepare_task=True)
+    if entry_page is None and page.ad_finished() and _ad_offer_present(page):
+        task_log.write("继续处理上次广告的续看弹窗")
+        return _watch_ad_rewards(page)
     screen, button = entry_page or _search_reward_entry(page, kind)
     if button is None:
         raise RunError("任务列表里没有「看广告赚金币」入口")
@@ -4016,11 +4342,14 @@ def _run_target_video_keepalive(initial: Screen | None = None) -> Screen:
     return page
 
 
-def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = None) -> bool:
+def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = None,
+             pending_offer: Screen | None = None, pending_shop: Screen | None = None) -> bool:
     if key not in DOUYIN_TASKS:
         raise RunError(f"未知任务：{key}")
     label, _kind = DOUYIN_TASKS[key]
     task_log.begin(None, label=label)
+    if prepared is None and pending_offer is None and pending_shop is None:
+        _prepare_screen()
     attempt = None
     connection_lost = False
     before = None
@@ -4029,9 +4358,25 @@ def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = N
     status = "interrupted"
     slipped = False
     try:
-        screen = (prepared[0] if prepared is not None else
-                  _top_task_list(reach_task_page(ignore_rest_reminder=key == "video", prepare_task=True,
-                                                 settle_video_receipt=key == "video")))
+        if pending_shop is not None:
+            if (key != "shop" or prepared is not None or pending_offer is not None
+                    or pending_shop.shopping_zero_button() is None):
+                raise UnresolvedScreen("未确认上次逛街任务的归零面板")
+            screen = pending_shop
+        elif pending_offer is not None:
+            if (key != "ad" or prepared is not None or not pending_offer.ad_finished()
+                    or not _ad_offer_present(pending_offer)):
+                raise UnresolvedScreen("未确认上次广告的续看弹窗")
+            screen = pending_offer
+        elif prepared is not None:
+            screen = prepared[0]
+        else:
+            screen = reach_task_page(ignore_rest_reminder=key == "video", prepare_task=True,
+                                     settle_video_receipt=key == "video", resume_ad_offer=key == "ad",
+                                     resume_shop=key == "shop")
+            if not ((key == "ad" and screen.ad_finished() and _ad_offer_present(screen))
+                    or (key == "shop" and screen.shopping_zero_button() is not None)):
+                screen = _top_task_list(screen)
         entry_page = None if prepared is None else (prepared[1], prepared[2])
         before = screen.balance()
         attempt = start_task_earning(key, before)
@@ -4080,6 +4425,11 @@ def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = N
                 if page is not None:
                     after = page.balance()
                 if page is not None and key in {"ad", "shop", "video", "chest"} and status == "complete":
+                    if (key == "chest" and after is None and page.return_to_top is not None
+                            and _task_list_open(page)):
+                        task_log.write("宝箱已结算，回到赚钱页顶部补读金币")
+                        page = _top_task_list(page)
+                        after = page.balance()
                     # 余额刷新可能晚于弹窗关闭，保留完成证据并补读余额。
                     for _ in range(3):
                         if not page.task_page() or (after is not None and (before is None or after > before)):
@@ -4103,29 +4453,51 @@ def run_task(key: str, *, prepared: tuple[Screen, Screen, ScreenText] | None = N
 
 
 def run_full_auto() -> bool:
-    """Poll only ad and shopping, skipping entries that are not ready."""
+    """逐项巡检，宝箱从赚钱页右下角浮标判断，其他入口按任务行查找。"""
     task_log.begin(None, label="全自动")
-    task_log.write("按看广告赚金币、逛街赚钱的顺序巡检")
+    labels = "、".join(DOUYIN_TASKS[key][0] for key in FULL_AUTO_ORDER)
+    task_log.write(f"按{labels}的顺序巡检")
     next_start = time.monotonic()
     while True:
         ran = False
-        for kind in (TaskKind.ad, TaskKind.shop):
+        for key in FULL_AUTO_ORDER:
             task_log.begin(None, label="全自动")
             if (delay := next_start - time.monotonic()) > 0:
                 progress.wait(progress.APP_DOUYIN, "全自动", "等待下一项任务", delay)
-            top = _top_task_list(reach_task_page(prepare_task=True))
-            page, button = _search_reward_entry(top, kind, quiet=True)
+            _prepare_screen()
+            current = reach_task_page(prepare_task=True, resume_ad_offer=True, resume_shop=True)
+            if current.shopping_zero_button() is not None:
+                if not run_task("shop", pending_shop=current):
+                    return False
+                next_start = time.monotonic() + 31
+                ran = True
+                break
+            if current.ad_finished() and _ad_offer_present(current):
+                # 先结清上次中断的广告，再从宝箱开始新一轮，避免通用返回流程直接退出续看。
+                if not run_task("ad", pending_offer=current):
+                    return False
+                next_start = time.monotonic() + 31
+                ran = True
+                break
+            top = _top_task_list(current)
+            if key == "chest":
+                page, button = top, _chest_badge(top)
+                if button is not None and button.text != CHEST_READY:
+                    task_log.write(f"宝箱冷却中，{button.text}，本轮跳过")
+                    continue
+            else:
+                page, button = _search_reward_entry(top, TaskKind(key), quiet=True)
             if button is None:
                 if not _task_list_open(page):
                     raise UnresolvedScreen("巡检时离开赚钱任务页，保留当前画面")
-                task_log.write(f"「{kind.label}」暂未确认可用入口")
+                task_log.write(f"「{DOUYIN_TASKS[key][0]}」暂未确认可用入口")
                 continue
             ran = True
-            if not run_task(kind.value, prepared=(top, page, button)):
+            if not run_task(key, prepared=(top, page, button)):
                 return False
             next_start = time.monotonic() + 31
         if not ran:
-            progress.wait(progress.APP_DOUYIN, "全自动", "等待复查两项任务", 31)
+            progress.wait(progress.APP_DOUYIN, "全自动", "等待复查三项任务", 31)
 
 
 def run_task_all() -> bool:
